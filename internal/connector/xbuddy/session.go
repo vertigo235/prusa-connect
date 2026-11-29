@@ -54,11 +54,14 @@ const (
 // any other command it answers nothing: see answer.
 const eventAccepted = "ACCEPTED"
 
-// patchBacklog bounds how many state patches may be waiting for the host. It is
-// small because the host reads continuously, and it is not zero because a
+// patchBacklog bounds how many state patches may be waiting for the host. It
+// must hold one full telemetry frame: a printer reports its whole state at 4
+// Hz, and a Core One INDX mid-print carries more than two hundred paths, so a
+// backlog smaller than one frame drops patches whenever the host loses a few
+// milliseconds to a flush or a garbage collection. It is not zero because a
 // printer reporting telemetry at 4 Hz should not wait for each frame to be
 // picked up.
-const patchBacklog = 64
+const patchBacklog = 1024
 
 // maxFrameBytes bounds one printer-to-server frame.
 const maxFrameBytes = 1 << 20
