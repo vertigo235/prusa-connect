@@ -169,6 +169,10 @@ RUN go run ./cmd/compress-app ./internal/transport/http/httpapi/appdist
 ARG CONFIG_FILE=config/config.yaml
 ARG EXTRA_BUILD_TAGS=""
 ARG BUILD_VERSION=""
+# An optional build file composes an adapter into the server binary. Deployment
+# profiles use this instead of the normal in-tree main package build.
+ARG COMPOSE_BUILD_FILE=""
+ARG COMPOSE_BUILD_OUTPUT=""
 ARG UPGRADE_PUBLIC_KEYS=""
 # Where the binary links its documentation: the beta portal while the project
 # is private. A public build passes --build-arg DOCS_URL=<the public site>.
@@ -177,12 +181,22 @@ ARG DOCS_URL=https://beta.prusa3d.com/connect-local/docs/{version}/
 # for linux/arm/v7, and GOARM takes the number alone. Empty on amd64 and arm64,
 # where Go ignores GOARM.
 ARG TARGETOS TARGETARCH TARGETVARIANT
-RUN TAGS="$(go run ./cmd/detect-build-tags --config "$CONFIG_FILE" --variant full --extra "$EXTRA_BUILD_TAGS")" && \
-    echo "Building with tags: full $TAGS" && \
-    GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" CGO_ENABLED=0 \
-    go build -v -tags "full $TAGS" \
-    -ldflags="-X github.com/prusa3d/prusa-connect/internal/kernel/version.stamped=${BUILD_VERSION} -X github.com/prusa3d/prusa-connect/internal/kernel/version.docsURL=${DOCS_URL} -X github.com/prusa3d/prusa-connect/internal/upgrade.officialPublicKeys=${UPGRADE_PUBLIC_KEYS}" \
-    -o /prusa_connect ./cmd/prusa-connect
+RUN if [ -n "$COMPOSE_BUILD_FILE" ]; then \
+      go build -o /tmp/compose-build ./cmd/compose-build && \
+      OUTPUT="${COMPOSE_BUILD_OUTPUT:-/tmp/server-composed}" && \
+      mkdir -p "$(dirname "$OUTPUT")" && \
+      GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" \
+      /tmp/compose-build --config "$COMPOSE_BUILD_FILE" --output "$OUTPUT" \
+      --ldflags "-X github.com/prusa3d/prusa-connect/internal/kernel/version.stamped=${BUILD_VERSION} -X github.com/prusa3d/prusa-connect/internal/kernel/version.docsURL=${DOCS_URL} -X github.com/prusa3d/prusa-connect/internal/upgrade.officialPublicKeys=${UPGRADE_PUBLIC_KEYS}" && \
+      cp "$OUTPUT" /prusa_connect; \
+    else \
+      TAGS="$(go run ./cmd/detect-build-tags --config "$CONFIG_FILE" --variant full --extra "$EXTRA_BUILD_TAGS")" && \
+      echo "Building with tags: full $TAGS" && \
+      GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOARM="${TARGETVARIANT#v}" CGO_ENABLED=0 \
+      go build -v -tags "full $TAGS" \
+      -ldflags="-X github.com/prusa3d/prusa-connect/internal/kernel/version.stamped=${BUILD_VERSION} -X github.com/prusa3d/prusa-connect/internal/kernel/version.docsURL=${DOCS_URL} -X github.com/prusa3d/prusa-connect/internal/upgrade.officialPublicKeys=${UPGRADE_PUBLIC_KEYS}" \
+      -o /prusa_connect ./cmd/prusa-connect; \
+    fi
 
 # The parts release, laid out by the script its own gate packs with. Its Go
 # module binds the sdk to this checkout through a replace, and its two
