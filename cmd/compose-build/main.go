@@ -62,6 +62,7 @@ func run(ctx context.Context, args []string, stdout, stderr *os.File) int {
 	workDir := flags.String("work", "", "the scratch directory to generate into, defaulting to a temporary one")
 	keep := flags.Bool("keep", false, "leave the generated module in place after the build")
 	printOnly := flags.Bool("print", false, "write the generated module and stop, building nothing")
+	ldflags := flags.String("ldflags", "", "linker flags passed to the composed go build")
 
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
@@ -81,7 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr *os.File) int {
 	if err = compose(
 		ctx,
 		build,
-		options{work: *workDir, keep: *keep, printOnly: *printOnly},
+		options{work: *workDir, keep: *keep, printOnly: *printOnly, ldflags: *ldflags},
 		stdout,
 		stderr,
 	); err != nil {
@@ -98,6 +99,7 @@ type options struct {
 	work      string
 	keep      bool
 	printOnly bool
+	ldflags   string
 }
 
 // Build is the configuration an operator writes. Every key has a default. The
@@ -284,7 +286,12 @@ func compose(ctx context.Context, build Build, opts options, stdout, stderr *os.
 
 	fmt.Fprintln(stdout, "Building with tags: "+tags)
 
-	compile := goCommand(ctx, work, stderr, "build", "-tags", tags, "-o", output, ".")
+	args := []string{"build", "-tags", tags}
+	if opts.ldflags != "" {
+		args = append(args, "-ldflags", opts.ldflags)
+	}
+	args = append(args, "-o", output, ".")
+	compile := goCommand(ctx, work, stderr, args...)
 	if err = compile.Run(); err != nil {
 		return fmt.Errorf("build the composed binary: %w", err)
 	}
