@@ -56,11 +56,27 @@ type Service struct {
 	Now      func() time.Time
 }
 
+// Current is a print the printer reports that is not necessarily in this
+// queue. A queue can be added after a print was started on the printer.
+type Current struct {
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Path             string    `json:"path"`
+	Started          time.Time `json:"started_at"`
+	RemainingSeconds int64     `json:"remaining_seconds"`
+	Progress         float64   `json:"progress"`
+	QueueEntryID     string    `json:"queue_entry_id,omitempty"`
+}
+
 // View is one printer's queue as a person sees it.
 type View struct {
 	queue.Queue
 
 	Printer runner.Printer `json:"printer"`
+	// Current is the print on the printer now, even when it was not started
+	// from this queue.
+	Current        *Current `json:"current,omitempty"`
+	CurrentUnknown bool     `json:"current_unknown,omitempty"`
 	// StartsAlone says the queue may start the next file by itself once the
 	// printer is ready. Without it a person starts each file.
 	StartsAlone bool `json:"starts_alone"`
@@ -221,13 +237,13 @@ func (s Service) operates(ctx context.Context, by, device string) (bool, error) 
 }
 
 // view answers a printer's queue as the person sees it.
-func (s Service) view(ctx context.Context, held queue.Queue, at printerAt) View {
-	return s.viewAsking(ctx, held, at, true)
+func (s Service) view(ctx context.Context, by string, held queue.Queue, at printerAt) View {
+	return s.viewAsking(ctx, by, held, at, true)
 }
 
 // viewAsking is view. alone says whether to ask the host if the queue may
 // start by itself there, which costs one check.
-func (s Service) viewAsking(ctx context.Context, held queue.Queue, at printerAt, alone bool) View {
+func (s Service) viewAsking(ctx context.Context, by string, held queue.Queue, at printerAt, alone bool) View {
 	values := s.Settings()
 	held.Device = at.device
 
@@ -246,24 +262,70 @@ func (s Service) viewAsking(ctx context.Context, held queue.Queue, at printerAt,
 		Limits:      Limits{MaxWaiting: values.MaxWaiting, KeepHistory: values.KeepHistory},
 	}
 
-	// One question more of the printer, and only while a file of the queue
-	// prints: it is what the page draws the end of the print from.
-	if active := held.Active(); active != nil && active.State == queue.Printing {
-		out.RemainingSeconds, out.Progress = s.Runner.Printing(ctx, at.device)
+	// This also finds a print started outside the queue, so the page does not
+	// promise the waiting files will start while the printer is already busy.
+	// Idle printers skip the extra jobs read, which keeps a large board cheap.
+	active := held.Active()
+	out.CurrentUnknown = active != nil && active.State == queue.Printing && !at.printer.Connected
+	readCurrent := at.printer.Connected &&
+		active != nil && (active.State == queue.Sending || active.State == queue.Printing)
+	readCurrent = readCurrent || mayHaveCurrent(at.printer)
+	if readCurrent {
+		current, err := s.Runner.Current(ctx, by, at.device)
+		switch {
+		case err != nil, current == nil:
+			out.CurrentUnknown = (active != nil && active.State == queue.Printing) ||
+				mayHaveCurrent(at.printer)
+		default:
+			name := current.DisplayName
+			if name == "" && current.Path != "" {
+				name = path.Base(current.Path)
+			}
+			out.Current = &Current{
+				ID: current.ID, Name: name, Path: current.Path, Started: current.Started,
+				RemainingSeconds: max(current.TimeRemaining, 0), Progress: max(current.Progress, 0),
+			}
+
+			if active != nil && runner.MatchesCurrent(*active, *current) {
+				out.Current.QueueEntryID = active.ID
+				// The remaining time is kept on the old fields for the
+				// queue-owned active entry. Do not apply it to a different print.
+				if active.State == queue.Sending || active.State == queue.Printing {
+					out.RemainingSeconds = out.Current.RemainingSeconds
+					out.Progress = out.Current.Progress
+				}
+			}
+		}
 	}
 
 	return out
 }
 
+// mayHaveCurrent reports whether the printer state can mean that a job is
+// still on the bed. It deliberately does not use Free: an offline printer is
+// not a printer with a current job, and a connector may omit accepted verbs.
+func mayHaveCurrent(printer runner.Printer) bool {
+	if !printer.Connected {
+		return false
+	}
+
+	switch printer.State {
+	case "PRINTING", "PAUSED", "ATTENTION", "BUSY":
+		return true
+	default:
+		return false
+	}
+}
+
 // answerQueue answers a printer's queue after a change. A change that was
 // written is answered even when the printer could not be read again, with
 // what the route already knew of it.
-func (s Service) answerQueue(w http.ResponseWriter, r *http.Request, status int, held queue.Queue, at printerAt) {
+func (s Service) answerQueue(w http.ResponseWriter, r *http.Request, by string, status int, held queue.Queue, at printerAt) {
 	if printer, err := s.Runner.Look(r.Context(), "", at.device); err == nil {
 		at.printer = printer
 	}
 
-	answer(w, status, s.view(r.Context(), held, at))
+	answer(w, status, s.view(r.Context(), by, held, at))
 }
 
 // overview answers every printer the person sees, with its queue in short.
@@ -363,7 +425,7 @@ func (s Service) board(w http.ResponseWriter, r *http.Request, by string) {
 		at := printerAt{device: printer.ID, printer: printer.Printer, mayChange: may}
 		// The overview reads starts_alone only for a queue with a file
 		// waiting, so an empty queue costs no check.
-		out.Queues = append(out.Queues, s.viewAsking(ctx, held, at, held.Next() != nil))
+		out.Queues = append(out.Queues, s.viewAsking(ctx, by, held, at, held.Next() != nil))
 	}
 
 	answer(w, http.StatusOK, out)
@@ -383,7 +445,7 @@ func (s Service) show(w http.ResponseWriter, r *http.Request, by string, at prin
 		held = s.Runner.Fill(r.Context(), by, at.device, held)
 	}
 
-	view := s.view(r.Context(), held, at)
+	view := s.view(r.Context(), by, held, at)
 
 	// The switch that lets the queue start alone is a grant the page writes
 	// to the host, which tells the module nothing. A page reads the queue
@@ -545,7 +607,7 @@ func (s Service) add(w http.ResponseWriter, r *http.Request, by string, at print
 		}
 	}
 
-	s.answerQueue(w, r, http.StatusCreated, held, at)
+	s.answerQueue(w, r, by, http.StatusCreated, held, at)
 }
 
 // mayRead refuses a file the person may not read or that is not there. It
@@ -637,7 +699,7 @@ func (s Service) onPrinter(
 	return facts, true
 }
 
-func (s Service) remove(w http.ResponseWriter, r *http.Request, _ string, at printerAt) {
+func (s Service) remove(w http.ResponseWriter, r *http.Request, by string, at printerAt) {
 	id := r.PathValue("entry")
 
 	held, err := s.Store.Update(r.Context(), at.device, func(q *queue.Queue) error {
@@ -649,7 +711,7 @@ func (s Service) remove(w http.ResponseWriter, r *http.Request, _ string, at pri
 		return
 	}
 
-	s.answerQueue(w, r, http.StatusOK, held, at)
+	s.answerQueue(w, r, by, http.StatusOK, held, at)
 }
 
 // moveBody is the body of the move route.
@@ -658,7 +720,7 @@ type moveBody struct {
 	Position int `json:"position"`
 }
 
-func (s Service) move(w http.ResponseWriter, r *http.Request, _ string, at printerAt) {
+func (s Service) move(w http.ResponseWriter, r *http.Request, by string, at printerAt) {
 	var body moveBody
 	if !readJSON(w, r, &body) {
 		return
@@ -675,7 +737,7 @@ func (s Service) move(w http.ResponseWriter, r *http.Request, _ string, at print
 		return
 	}
 
-	s.answerQueue(w, r, http.StatusOK, held, at)
+	s.answerQueue(w, r, by, http.StatusOK, held, at)
 }
 
 // start sends the next file now, as the person.
@@ -689,7 +751,7 @@ func (s Service) start(w http.ResponseWriter, r *http.Request, by string, at pri
 		return
 	}
 
-	s.answerQueue(w, r, http.StatusOK, held, at)
+	s.answerQueue(w, r, by, http.StatusOK, held, at)
 }
 
 // readyBody is the body of the ready route.
@@ -738,10 +800,10 @@ func (s Service) ready(w http.ResponseWriter, r *http.Request, by string, at pri
 		return
 	}
 
-	s.answerQueue(w, r, http.StatusOK, held, at)
+	s.answerQueue(w, r, by, http.StatusOK, held, at)
 }
 
-func (s Service) clearHistory(w http.ResponseWriter, r *http.Request, _ string, at printerAt) {
+func (s Service) clearHistory(w http.ResponseWriter, r *http.Request, by string, at printerAt) {
 	held, err := s.Store.Update(r.Context(), at.device, func(q *queue.Queue) error {
 		if len(q.History) == 0 {
 			return queue.ErrUnchanged
@@ -757,7 +819,7 @@ func (s Service) clearHistory(w http.ResponseWriter, r *http.Request, _ string, 
 		return
 	}
 
-	s.answerQueue(w, r, http.StatusOK, held, at)
+	s.answerQueue(w, r, by, http.StatusOK, held, at)
 }
 
 // refusePrinter answers a printer the server would not read for the person.
